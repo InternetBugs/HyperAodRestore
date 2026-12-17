@@ -16,6 +16,7 @@ public final class AodRestore implements IXposedHookLoadPackage {
     private static final String TAG = "HyperAodRestore";
     private static final String SYSTEM_UI = "com.android.systemui";
     private static final String HOST = "com.android.keyguard.injector.DozeServiceHostInjector";
+    private static final String PANEL = "com.android.keyguard.panel.KeyguardPanelViewController";
 
     @Override
     public void handleLoadPackage(LoadPackageParam app) {
@@ -24,23 +25,54 @@ public final class AodRestore implements IXposedHookLoadPackage {
         }
         try {
             Class<?> host = app.classLoader.loadClass(HOST);
-            Class<?> callback = app.classLoader.loadClass(HOST + "$initialize$2");
+            Class<?> panel = app.classLoader.loadClass(PANEL);
+            Class<?> callback = app.classLoader.loadClass(PANEL + "$keyguardUpdateMonitorInjectorCallback$1");
             Field owner = callback.getDeclaredField("this$0");
-            if (owner.getType() != host) {
+            if (owner.getType() != panel) {
                 Log.w(TAG, "Unsupported lock screen callback");
                 return;
             }
             owner.setAccessible(true);
             Method changed = callback.getDeclaredMethod("onKeyguardOccludedChanged", boolean.class);
-            XposedBridge.hookMethod(changed, new OcclusionHook(host, owner));
-            Log.i(TAG, "Watching lock screen occlusion");
+            Class<?> service = app.classLoader.loadClass("com.android.keyguard.doze.MiuiDozeService");
+            Class<?> observer = app.classLoader.loadClass(PANEL + "$wakeObserver$1");
+            Method start = service.getDeclaredMethod("onDreamingStarted");
+            Field serviceHost = service.getField("mDozeServiceHostInjector");
+            Method wake = observer.getDeclaredMethod("onStartedWakingUp");
+            OcclusionHook hook = new OcclusionHook(host, panel, owner);
+            XposedBridge.hookMethod(wake, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    hook.pendingPanel = null;
+                }
+            });
+            XposedBridge.hookMethod(start, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws IllegalAccessException {
+                    Object panel = hook.pendingPanel;
+                    if (panel != null && !param.hasThrowable()
+                            && serviceHost.get(param.thisObject) == hook.dozeHost.get(panel)) {
+                        hook.restoreIfEligible(panel);
+                    }
+                }
+            });
+            XposedBridge.hookMethod(changed, hook);
+            Log.i(TAG, "Watching lock screen occlusion and full AOD layout");
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             Log.e(TAG, "Incompatible SystemUI, hook skipped", error);
         }
     }
 
     private static final class OcclusionHook extends XC_MethodHook {
+        // Keyguard and MiuiDozeService dispatch these callbacks on the SystemUI main thread.
+        private Object pendingPanel;
         private final Field owner;
+        private final Field dozeHost;
+        private final Field panelOccluded;
+        private final Field panelInteractive;
+        private final Field hasAnimatedToFullAod;
+        private final Field root;
+        private final Method applyLayout;
         private final Field handler;
         private final Field power;
         private final Field occluded;
@@ -55,8 +87,15 @@ public final class AodRestore implements IXposedHookLoadPackage {
         private final Method recalculate;
         private final Method sendCommand;
 
-        OcclusionHook(Class<?> host, Field owner) throws ReflectiveOperationException {
+        OcclusionHook(Class<?> host, Class<?> panel, Field owner) throws ReflectiveOperationException {
             this.owner = owner;
+            dozeHost = panel.getField("dozeServiceHost");
+            panelOccluded = panel.getField("keyguardOccluded");
+            panelInteractive = panel.getField("interactive");
+            hasAnimatedToFullAod = panel.getField("hasAnimatedToFullAod");
+            root = panel.getField("keyguardRootView");
+            applyLayout = panel.getDeclaredMethod("linkageViewAnim$default",
+                    panel, boolean.class, String.class, int.class);
             handler = host.getField("mHandler");
             power = host.getField("mPowerManager");
             occluded = host.getField("mKeyguardOccluded");
@@ -75,28 +114,40 @@ public final class AodRestore implements IXposedHookLoadPackage {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) throws IllegalAccessException {
             if ((boolean) param.args[0]) {
+                pendingPanel = null;
                 return;
             }
-            Object host = owner.get(param.thisObject);
+            Object panel = owner.get(param.thisObject);
             // Capture the old value before HyperOS overwrites it. Repeated false events are common.
-            if (occluded.getBoolean(host) && started.getBoolean(host) && !interactive.getBoolean(host)) {
-                param.setObjectExtra(TAG, host);
+            if (panelOccluded.getBoolean(panel) && !panelInteractive.getBoolean(panel)) {
+                param.setObjectExtra(TAG, panel);
             }
         }
 
         @Override
         protected void afterHookedMethod(MethodHookParam param) throws IllegalAccessException {
-            Object host = param.getObjectExtra(TAG);
-            if (host != null && !param.hasThrowable()) {
-                // Let all keyguard observers finish processing this transition first.
-                Handler queue = (Handler) handler.get(host);
-                queue.post(() -> restoreIfEligible(host));
+            Object panel = param.getObjectExtra(TAG);
+            if (panel != null && !param.hasThrowable()) {
+                Handler queue = (Handler) handler.get(dozeHost.get(panel));
+                pendingPanel = panel;
+                // Let the other occlusion observers run before checking the AOD host.
+                queue.post(() -> restoreIfEligible(panel));
             }
         }
 
-        private void restoreIfEligible(Object host) {
+        private void restoreIfEligible(Object panel) {
+            if (panel != pendingPanel) {
+                return;
+            }
             try {
-                if (!started.getBoolean(host) || interactive.getBoolean(host)
+                Object host = dozeHost.get(panel);
+                // Camera can close before onDreamingStarted. Finish there, or cancel on wake.
+                if (!started.getBoolean(host)) {
+                    return;
+                }
+                pendingPanel = null;
+                if (panelInteractive.getBoolean(panel) || panelOccluded.getBoolean(panel)
+                        || interactive.getBoolean(host)
                         || ((PowerManager) power.get(host)).isInteractive()
                         || occluded.getBoolean(host) || !showing.getBoolean(host)
                         || bouncer.getBoolean(host) || powerSave.getBoolean(host)
@@ -106,13 +157,24 @@ public final class AodRestore implements IXposedHookLoadPackage {
                 }
 
                 recalculate.invoke(host);
-                if (fullAod.getBoolean(host)) {
-                    sendCommand.invoke(host, 1, "full_aod");
-                    Log.i(TAG, "Requested full AOD after occlusion cleared");
-                } else {
+                if (!fullAod.getBoolean(host)) {
                     Log.d(TAG, "HyperOS kept the standard AOD style");
+                    return;
                 }
+
+                // Use the ROM's non-animated sleep path to hide the depth layer and place
+                // the clock, status bar and notifications before removing the small AOD.
+                boolean needsLayout = !hasAnimatedToFullAod.getBoolean(panel);
+                if (needsLayout) {
+                    if (root.get(panel) == null) {
+                        return;
+                    }
+                    applyLayout.invoke(null, panel, false, null, 4);
+                }
+                sendCommand.invoke(host, 1, "full_aod");
+                Log.i(TAG, "Requested full AOD after occlusion cleared, applied layout=" + needsLayout);
             } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                pendingPanel = null;
                 Log.e(TAG, "Could not restore AOD", error);
             }
         }
