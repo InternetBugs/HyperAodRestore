@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'dev.aodrestore.hyperos'
+    namespace 'io.github.internetbugs.HyperAodRestore'
     compileSdk 36
 
     defaultConfig {
-        applicationId 'dev.aodrestore.hyperos'
+        applicationId 'io.github.internetbugs.HyperAodRestore'
         minSdk 34
         targetSdk 36
         versionCode 7

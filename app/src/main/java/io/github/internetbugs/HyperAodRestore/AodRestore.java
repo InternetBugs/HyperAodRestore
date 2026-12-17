@@ -1,4 +1,4 @@
-package dev.aodrestore.hyperos;
+package io.github.internetbugs.HyperAodRestore;
 
 import android.os.Handler;
 import android.os.PowerManager;
