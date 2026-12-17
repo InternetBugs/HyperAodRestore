@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">全屏 AOD 恢复</string>
+    <string name="description">在锁屏遮挡解除后，按 HyperOS 的显示条件恢复全屏息屏样式。</string>
+    <string-array name="xposed_scope">
+        <item>com.android.systemui</item>
+    </string-array>
+</resources>
