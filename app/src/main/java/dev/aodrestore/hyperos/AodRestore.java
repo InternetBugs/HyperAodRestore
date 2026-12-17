@@ -45,6 +45,9 @@ public final class AodRestore implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     hook.pendingPanel = null;
+                    if (hook.transition != null) {
+                        hook.transition.finish(true);
+                    }
                 }
             });
             XposedBridge.hookMethod(start, new XC_MethodHook() {
@@ -59,15 +62,17 @@ public final class AodRestore implements IXposedHookLoadPackage {
             });
             XposedBridge.hookMethod(changed, hook);
             Log.i(TAG, "Watching lock screen occlusion and full AOD layout");
-            hook.installTransitionHook(host);
+            hook.installTransitionHooks(host, panel, observer);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             Log.e(TAG, "Incompatible SystemUI, hook skipped", error);
         }
     }
 
     private static final class OcclusionHook extends XC_MethodHook {
+        private static final long OCCLUSION_GRACE_MS = 500;
         // Keyguard and MiuiDozeService dispatch these callbacks on the SystemUI main thread.
         private Object pendingPanel;
+        private CoveredSleep transition;
         private final Field owner;
         private final Field dozeHost;
         private final Field panelOccluded;
@@ -119,37 +124,109 @@ public final class AodRestore implements IXposedHookLoadPackage {
             sendCommand = host.getMethod("sendCommand", int.class, String.class);
         }
 
-        private void installTransitionHook(Class<?> host) {
+        private void installTransitionHooks(Class<?> host, Class<?> panel, Class<?> observer) {
             try {
                 Field editor = host.getField("isInEnteringEditorMode");
                 Field editBouncer = host.getField("mKeyguardEditBouncer");
                 Field pinned = host.getField("mScreenPinningActive");
                 Field fade = host.getField("mNeedScreenFade");
+                Field linkage = host.getField("mScreenOffNeedLinkageAnim");
                 Field shortcut = host.getField("miuiShortcutController");
                 Method launching = host.getClassLoader()
                         .loadClass("com.android.keyguard.shortcut.MiuiShortcutController")
                         .getMethod("isOccludedAnimationPlaying");
+                Field wakeOwner = observer.getDeclaredField("this$0");
+                wakeOwner.setAccessible(true);
+                Field controller = panel.getField("miuiBiometricUnlockController");
+                Field wallpaperTarget = controller.getType().getField("mIsWallpaperastarget");
+                Method setWallpaper = controller.getType().getMethod("setWallpaperAsTarget", boolean.class);
+                Method sleep = observer.getDeclaredMethod("onStartedGoingToSleep");
 
-                // While awake, HyperOS uses this flag to choose whether to power off
-                // the panel before starting doze. Leave the actual occlusion intact.
+                // Prepare the wallpaper before the camera surface disappears. The
+                // normal unocclude callback may arrive hundreds of milliseconds later.
+                XposedBridge.hookMethod(sleep, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws ReflectiveOperationException {
+                        Object owner = wakeOwner.get(param.thisObject);
+                        Object target = dozeHost.get(owner);
+                        if (transition != null || !panelOccluded.getBoolean(owner) || !occluded.getBoolean(target)
+                                || !fullAod.getBoolean(target) || !linkage.getBoolean(target)
+                                || started.getBoolean(target) || !canShowFullAod(target)) {
+                            return;
+                        }
+                        Object wallpaper = wallpaperTarget.getBoolean(null) ? null : controller.get(owner);
+                        CoveredSleep current = new CoveredSleep(target, wallpaper, setWallpaper);
+                        Handler queue = (Handler) handler.get(target);
+                        if (queue.postDelayed(current, OCCLUSION_GRACE_MS)) {
+                            transition = current;
+                            if (wallpaper != null) {
+                                setWallpaper.invoke(wallpaper, true);
+                            }
+                        }
+                    }
+                });
+
+                // HyperOS checks this flag both when choosing the power policy
+                // while awake and when selecting the first frame of the AOD.
                 XposedBridge.hookMethod(recalculate, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) throws ReflectiveOperationException {
                         Object target = param.thisObject;
-                        if (param.hasThrowable() || !occluded.getBoolean(target)
-                                || !interactive.getBoolean(target) || fullAod.getBoolean(target)
+                        if (param.hasThrowable() || !occluded.getBoolean(target) || fullAod.getBoolean(target)
                                 || fade.getBoolean(target) || editor.getBoolean(target)
                                 || editBouncer.getBoolean(target) || pinned.getBoolean(target)
                                 || !canShowFullAod(target) || (boolean) launching.invoke(shortcut.get(target))) {
                             return;
                         }
-                        fullAod.setBoolean(target, true);
-                        Log.d(TAG, "Prepared direct AOD transition on covered lock screen");
+                        if (interactive.getBoolean(target) || (transition != null && transition.host == target
+                                && linkage.getBoolean(target) && !started.getBoolean(target))) {
+                            fullAod.setBoolean(target, true);
+                        }
                     }
                 });
                 Log.i(TAG, "Watching full AOD transition policy");
             } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
                 Log.w(TAG, "Direct AOD transition unavailable", error);
+            }
+        }
+
+        private final class CoveredSleep implements Runnable {
+            final Object host;
+            final Object wallpaper;
+            final Method setWallpaper;
+
+            CoveredSleep(Object host, Object wallpaper, Method setWallpaper) {
+                this.host = host;
+                this.wallpaper = wallpaper;
+                this.setWallpaper = setWallpaper;
+            }
+
+            @Override
+            public void run() {
+                if (transition == this) {
+                    finish(false);
+                }
+            }
+
+            void finish(boolean waking) {
+                transition = null;
+                try {
+                    if (!occluded.getBoolean(host)) {
+                        return;
+                    }
+                    if (wallpaper != null) {
+                        setWallpaper.invoke(wallpaper, false);
+                    }
+                    if (waking || !started.getBoolean(host) || interactive.getBoolean(host)
+                            || ((PowerManager) power.get(host)).isInteractive()) {
+                        return;
+                    }
+                    recalculate.invoke(host);
+                    sendCommand.invoke(host, 0, "full_aod");
+                    Log.d(TAG, "Restored standard AOD while lock screen remains covered");
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                    Log.e(TAG, "Could not reset AOD while covered", error);
+                }
             }
         }
 
@@ -175,6 +252,7 @@ public final class AodRestore implements IXposedHookLoadPackage {
         protected void afterHookedMethod(MethodHookParam param) throws IllegalAccessException {
             Object panel = param.getObjectExtra(TAG);
             if (panel != null && !param.hasThrowable()) {
+                transition = null;
                 Handler queue = (Handler) handler.get(dozeHost.get(panel));
                 pendingPanel = panel;
                 // Let the other occlusion observers run before checking the AOD host.
