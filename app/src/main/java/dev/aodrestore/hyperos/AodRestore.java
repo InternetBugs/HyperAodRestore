@@ -59,6 +59,7 @@ public final class AodRestore implements IXposedHookLoadPackage {
             });
             XposedBridge.hookMethod(changed, hook);
             Log.i(TAG, "Watching lock screen occlusion and full AOD layout");
+            hook.installTransitionHook(host);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             Log.e(TAG, "Incompatible SystemUI, hook skipped", error);
         }
@@ -118,6 +119,45 @@ public final class AodRestore implements IXposedHookLoadPackage {
             sendCommand = host.getMethod("sendCommand", int.class, String.class);
         }
 
+        private void installTransitionHook(Class<?> host) {
+            try {
+                Field editor = host.getField("isInEnteringEditorMode");
+                Field editBouncer = host.getField("mKeyguardEditBouncer");
+                Field pinned = host.getField("mScreenPinningActive");
+                Field fade = host.getField("mNeedScreenFade");
+                Field shortcut = host.getField("miuiShortcutController");
+                Method launching = host.getClassLoader()
+                        .loadClass("com.android.keyguard.shortcut.MiuiShortcutController")
+                        .getMethod("isOccludedAnimationPlaying");
+
+                // While awake, HyperOS uses this flag to choose whether to power off
+                // the panel before starting doze. Leave the actual occlusion intact.
+                XposedBridge.hookMethod(recalculate, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws ReflectiveOperationException {
+                        Object target = param.thisObject;
+                        if (param.hasThrowable() || !occluded.getBoolean(target)
+                                || !interactive.getBoolean(target) || fullAod.getBoolean(target)
+                                || fade.getBoolean(target) || editor.getBoolean(target)
+                                || editBouncer.getBoolean(target) || pinned.getBoolean(target)
+                                || !canShowFullAod(target) || (boolean) launching.invoke(shortcut.get(target))) {
+                            return;
+                        }
+                        fullAod.setBoolean(target, true);
+                        Log.d(TAG, "Prepared direct AOD transition on covered lock screen");
+                    }
+                });
+                Log.i(TAG, "Watching full AOD transition policy");
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                Log.w(TAG, "Direct AOD transition unavailable", error);
+            }
+        }
+
+        private boolean canShowFullAod(Object host) throws ReflectiveOperationException {
+            return showing.getBoolean(host) && !bouncer.getBoolean(host) && !powerSave.getBoolean(host)
+                    && (boolean) isFullAodEnabled.invoke(host) && (boolean) isAodShow.invoke(host);
+        }
+
         @Override
         protected void beforeHookedMethod(MethodHookParam param) throws IllegalAccessException {
             if ((boolean) param.args[0]) {
@@ -170,9 +210,7 @@ public final class AodRestore implements IXposedHookLoadPackage {
                 if (panelInteractive.getBoolean(panel) || panelOccluded.getBoolean(panel)
                         || interactive.getBoolean(host)
                         || ((PowerManager) power.get(host)).isInteractive()
-                        || occluded.getBoolean(host) || !showing.getBoolean(host)
-                        || bouncer.getBoolean(host) || powerSave.getBoolean(host)
-                        || !(boolean) isAodShow.invoke(host) || !(boolean) isFullAodEnabled.invoke(host)) {
+                        || occluded.getBoolean(host) || !canShowFullAod(host)) {
                     Log.d(TAG, "Skipped restore after lock screen state changed");
                     return;
                 }
