@@ -3,6 +3,7 @@ package dev.aodrestore.hyperos;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.util.Log;
+import android.view.View;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -71,6 +72,9 @@ public final class AodRestore implements IXposedHookLoadPackage {
         private final Field panelOccluded;
         private final Field panelInteractive;
         private final Field hasAnimatedToFullAod;
+        private final Field depthEnabled;
+        private final Field depthInteractor;
+        private final Field depthImage;
         private final Field root;
         private final Method applyLayout;
         private final Field handler;
@@ -93,6 +97,9 @@ public final class AodRestore implements IXposedHookLoadPackage {
             panelOccluded = panel.getField("keyguardOccluded");
             panelInteractive = panel.getField("interactive");
             hasAnimatedToFullAod = panel.getField("hasAnimatedToFullAod");
+            depthEnabled = panel.getField("depthEffectEnable");
+            depthInteractor = panel.getField("keyguardDepthInteractor");
+            depthImage = depthInteractor.getType().getField("deductedImageView");
             root = panel.getField("keyguardRootView");
             applyLayout = panel.getDeclaredMethod("linkageViewAnim$default",
                     panel, boolean.class, String.class, int.class);
@@ -135,6 +142,20 @@ public final class AodRestore implements IXposedHookLoadPackage {
             }
         }
 
+        private boolean needsAodLayout(Object panel) throws IllegalAccessException {
+            if (!hasAnimatedToFullAod.getBoolean(panel)) {
+                return true;
+            }
+            // The panel flag can outlive the transition. Check the foreground that
+            // HyperOS normally fades to zero, leaving an in-progress fade alone.
+            if (!depthEnabled.getBoolean(panel)) {
+                return false;
+            }
+            View foreground = (View) depthImage.get(depthInteractor.get(panel));
+            return foreground != null && foreground.getVisibility() == View.VISIBLE
+                    && foreground.getAlpha() > 0f && foreground.getTransitionAlpha() == 1f;
+        }
+
         private void restoreIfEligible(Object panel) {
             if (panel != pendingPanel) {
                 return;
@@ -164,7 +185,7 @@ public final class AodRestore implements IXposedHookLoadPackage {
 
                 // Use the ROM's non-animated sleep path to hide the depth layer and place
                 // the clock, status bar and notifications before removing the small AOD.
-                boolean needsLayout = !hasAnimatedToFullAod.getBoolean(panel);
+                boolean needsLayout = needsAodLayout(panel);
                 if (needsLayout) {
                     if (root.get(panel) == null) {
                         return;
